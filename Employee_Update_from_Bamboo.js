@@ -31,7 +31,7 @@ define(['N/https', 'N/search', 'N/record', 'N/encode', 'N/format', 'N/log'],
      * Only the BambooHR row with this employeeNumber is processed.
      * Set to '' to sync everyone.
      */
-    const ONLY_EMPLOYEE_NUMBER = '';   // e.g. '570'
+    const ONLY_EMPLOYEE_NUMBER = '570';   // e.g. '570'
 
     /** Set true to also update first/last name from "Last, First". */
     const UPDATE_NAMES = false;
