@@ -3,12 +3,14 @@
  * @NScriptType MapReduceScript
  * @NModuleScope SameAccount
  *
+ * Employee Update from Bamboo  (script 7537)
  * BambooHR -> NetSuite Employee UPDATE sync
  * ------------------------------------------
  * Source : BambooHR Custom Report 357  (GET /api/v1/custom-reports/357)
  * Match  : BambooHR employeeNumber  ->  NetSuite employee custentity_tc_bamboo_id
  * Action : Updates EXISTING employees only (never creates).
  *          Only changed fields are written; record is saved only if something changed.
+ * Auth   : BambooHR API key is read from API Secret custsecret_tc_bamboo_key
  *
  * Report columns used:
  *   employeeNumber, lastNameFirstName, employmentStatus,
@@ -17,52 +19,47 @@
  *   customTable4874 (Fuel Surcharge e.g. "0.06 CAD" or ""),
  *   customTable4875 (Unit of Measure "km" / "mi")
  */
-define(['N/https', 'N/search', 'N/record', 'N/runtime', 'N/encode', 'N/format', 'N/log'],
-  (https, search, record, runtime, encode, format, log) => {
+define(['N/https', 'N/search', 'N/record', 'N/encode', 'N/format', 'N/log'],
+  (https, search, record, encode, format, log) => {
 
     const COMPANY_DOMAIN = 'trusscore';
-    const API_KEY = 'f679b00601d656ee3ad2b44b9876fa5d3e398a51';
     const REPORT_ID = '357';
     const PAGE_SIZE = 1000;
 
     /**
      * SINGLE-EMPLOYEE TEST MODE
      * Only the BambooHR row with this employeeNumber is processed.
-     * Set to null (or '') to sync everyone again.
+     * Set to '' to sync everyone.
      */
-    const ONLY_EMPLOYEE_NUMBER = '';   //570, Soni, Dhruv
+    const ONLY_EMPLOYEE_NUMBER = '';   // e.g. '570'
 
     /** Set true to also update first/last name from "Last, First". */
     const UPDATE_NAMES = false;
 
-    /**
-     * NetSuite field IDs.  >>> CONFIRM / REPLACE THE PLACEHOLDERS <<<
-     * Leave a value as null to skip that field. If a field ID doesn't exist on
-     * the employee form, the script logs it and skips it (no crash).
-     * Field type is detected automatically (List -> setText, Date, Number, Text).
-     */
+    /** NetSuite field IDs. Set a value to null to skip that field. */
     const NS_FIELDS = {
       hireDate:             'hiredate',
       mileageRate:          'custentity_mileage_rate',
       fuelSurcharge:        'custentity_fuel_surcharge',
       unitOfMeasure:        'custentity_unit_of_measure',
-      employmentStatus:     'employeestatus',            // list: Full-Time, Part-Time, Contractor, ...
+      employmentStatus:     'employeestatus',
       employmentStatusDate: 'custentity_effective_date'
     };
+
+    /** Builds "Basic base64(<key>:x)" from the API Secret - the key is never visible to the script. */
+    function getAuthHeader() {
+      const authKey = https.createSecureString({ input: '{custsecret_tc_bamboo_key}:x' });
+      authKey.convertEncoding({ fromEncoding: encode.Encoding.UTF_8, toEncoding: encode.Encoding.BASE_64 });
+      const authHeader = https.createSecureString({ input: 'Basic ' });
+      authHeader.appendSecureString({ secureString: authKey, keepEncoding: true });
+      return authHeader;
+    }
 
     // ---------------------------------------------------------------------
     // GET INPUT DATA
     // ---------------------------------------------------------------------
     function getInputData() {
-      const apiKey = API_KEY;
-      const reportId = REPORT_ID;
-
-      const auth = encode.convert({
-        string: apiKey + ':x',
-        inputEncoding: encode.Encoding.UTF_8,
-        outputEncoding: encode.Encoding.BASE_64
-      });
-      const headers = { Authorization: 'Basic ' + auth, Accept: 'application/json' };
+      const headers = { Authorization: getAuthHeader(), Accept: 'application/json' };
 
       const rows = [];
       let page = 1;
@@ -70,9 +67,9 @@ define(['N/https', 'N/search', 'N/record', 'N/runtime', 'N/encode', 'N/format', 
 
       do {
         const url = 'https://' + COMPANY_DOMAIN + '.bamboohr.com/api/v1/custom-reports/' +
-          reportId + '?page=' + page + '&page_size=' + PAGE_SIZE;
+          REPORT_ID + '?page=' + page + '&page_size=' + PAGE_SIZE;
         const resp = https.get({ url: url, headers: headers });
-log.debug('resp',resp)
+
         if (resp.code !== 200) {
           throw new Error('BambooHR HTTP ' + resp.code + ': ' + resp.body);
         }
@@ -80,8 +77,7 @@ log.debug('resp',resp)
         const body = JSON.parse(resp.body);
         (body.data || []).forEach((r) => rows.push(r));
 
-        const p = body.pagination || {};
-        totalPages = p.total_pages || 1;
+        totalPages = (body.pagination && body.pagination.total_pages) || 1;
         log.debug('BambooHR page ' + page + '/' + totalPages, 'rows so far: ' + rows.length);
         page++;
       } while (page <= totalPages && page <= 50);
@@ -93,12 +89,17 @@ log.debug('resp',resp)
         const target = String(ONLY_EMPLOYEE_NUMBER).trim();
         input = input.filter((r) => String(r.employeeNumber).trim() === target);
         if (input.length === 0) {
-          log.error('Single-employee mode', 'Emp# ' + target + ' not found in BambooHR report ' + reportId);
+          log.error('Single-employee mode', 'Emp# ' + target + ' not found in BambooHR report ' + REPORT_ID);
         } else {
-          log.audit('Single-employee mode', 'Processing only Emp# ' + target +
-            ' (' + input[0].lastNameFirstName + ')  row: ' + JSON.stringify(input[0]));
+          log.audit('Single-employee mode', 'Processing only Emp# ' + target + ' (' + input[0].lastNameFirstName + ')');
         }
       }
+
+      // One search for all employees instead of one search per row in map.
+      const nsIdsByEmpNum = getEmployeeIdsByBambooNumber();
+      input.forEach((r) => {
+        r.__nsIds = nsIdsByEmpNum[String(r.employeeNumber).trim().toLowerCase()] || [];
+      });
 
       return input;
     }
@@ -111,7 +112,7 @@ log.debug('resp',resp)
       const empNum = String(row.employeeNumber).trim();
 
       try {
-        const matches = findEmployeesByEmpNumber(empNum);
+        const matches = row.__nsIds || [];
 
         if (matches.length === 0) {
           context.write({ key: 'notFound', value: empNum + ' (' + row.lastNameFirstName + ')' });
@@ -139,17 +140,10 @@ log.debug('resp',resp)
         applyField(emp, NS_FIELDS.employmentStatusDate, row.employmentStatusEffectiveDate, changes);
 
         // --- Mileage ---
-        // null  = BambooHR has no value yet (new hire) -> leave NetSuite alone
-        // ""    = explicitly blank in BambooHR       -> clear in NetSuite
-        if (row.customTable4873 !== null && row.customTable4873 !== undefined) {
-          applyField(emp, NS_FIELDS.mileageRate, row.customTable4873, changes);
-        }
-        if (row.customTable4874 !== null && row.customTable4874 !== undefined) {
-          applyField(emp, NS_FIELDS.fuelSurcharge, row.customTable4874, changes);
-        }
-        if (row.customTable4875 !== null && row.customTable4875 !== undefined) {
-          applyField(emp, NS_FIELDS.unitOfMeasure, row.customTable4875, changes);
-        }
+        // null = BambooHR has no value yet -> leave NetSuite alone;  "" = blank in BambooHR -> clear in NetSuite
+        if (row.customTable4873 != null) applyField(emp, NS_FIELDS.mileageRate, row.customTable4873, changes);
+        if (row.customTable4874 != null) applyField(emp, NS_FIELDS.fuelSurcharge, row.customTable4874, changes);
+        if (row.customTable4875 != null) applyField(emp, NS_FIELDS.unitOfMeasure, row.customTable4875, changes);
 
         if (changes.length) {
           emp.save({ ignoreMandatoryFields: true });
@@ -190,10 +184,28 @@ log.debug('resp',resp)
     // HELPERS
     // ---------------------------------------------------------------------
 
+    /** { '<bamboo employee number>': [nsInternalId, ...] } for every employee that has one. */
+    function getEmployeeIdsByBambooNumber() {
+      const out = {};
+      const paged = search.create({
+        type: search.Type.EMPLOYEE,
+        filters: [['custentity_tc_bamboo_id', 'isnotempty', '']],
+        columns: ['internalid', 'custentity_tc_bamboo_id']
+      }).runPaged({ pageSize: 1000 });
+
+      paged.pageRanges.forEach((pr) => {
+        paged.fetch({ index: pr.index }).data.forEach((r) => {
+          const key = String(r.getValue('custentity_tc_bamboo_id')).trim().toLowerCase();
+          (out[key] = out[key] || []).push(r.id);
+        });
+      });
+      return out;
+    }
+
     /**
      * Sets a field only if the value differs. Detects field type:
      *  select/multiselect -> setText, date -> Date object,
-     *  numeric -> number ("0.70 CAD" stored as 0.70), text -> value as-is ("0.70 CAD").
+     *  numeric -> number ("0.70 CAD" stored as 0.70), text -> value as-is.
      */
     function applyField(rec, fieldId, rawValue, changes) {
       if (!fieldId || rawValue === undefined || rawValue === null) return;
@@ -214,7 +226,6 @@ log.debug('resp',resp)
             rec.setText({ fieldId: fieldId, text: newStr });
             changes.push(fieldId + ': "' + cur + '" -> "' + newStr + '"');
           } catch (e) {
-            // value not in the NetSuite list - skip this field, keep the other updates
             log.error('List value not found - ' + fieldId, '"' + newStr + '" does not exist in NetSuite list. ' + (e.message || e));
           }
         }
@@ -234,7 +245,7 @@ log.debug('resp',resp)
       if (['currency', 'currency2', 'float', 'integer', 'percent', 'rate'].indexOf(type) !== -1) {
         const cur = rec.getValue({ fieldId: fieldId });
         const curNum = (cur === '' || cur === null) ? '' : Number(cur);
-        const amt = parseMoney(newStr).amount;            // "0.70 CAD" -> 0.70
+        const amt = parseMoney(newStr).amount;
         const newNum = amt === '' ? '' : Number(amt);
         if (curNum !== newNum) {
           rec.setValue({ fieldId: fieldId, value: newNum });
@@ -243,7 +254,6 @@ log.debug('resp',resp)
         return;
       }
 
-      // text / textarea / anything else
       const cur = rec.getValue({ fieldId: fieldId });
       const curStr = cur == null ? '' : String(cur);
       if (curStr !== newStr) {
@@ -275,23 +285,11 @@ log.debug('resp',resp)
 
     function toIso(d) {
       const dt = d instanceof Date ? d : format.parse({ value: d, type: format.Type.DATE });
-      const mm = ('0' + (dt.getMonth() + 1)).slice(-2);
-      const dd = ('0' + dt.getDate()).slice(-2);
-      return dt.getFullYear() + '-' + mm + '-' + dd;
+      return dt.getFullYear() + '-' + ('0' + (dt.getMonth() + 1)).slice(-2) + '-' + ('0' + dt.getDate()).slice(-2);
     }
 
     function isEmpty(v) {
       return v === null || v === undefined || String(v).trim() === '' || v === 'null';
-    }
-
-    function findEmployeesByEmpNumber(empNum) {
-      const ids = [];
-      search.create({
-        type: search.Type.EMPLOYEE,
-        filters: [['custentity_tc_bamboo_id', 'is', empNum]],
-        columns: ['internalid']
-      }).run().getRange({ start: 0, end: 5 }).forEach((r) => ids.push(r.id));
-      return ids;
     }
 
     return { getInputData, map, reduce, summarize };
