@@ -28,8 +28,8 @@ function (search, record, https, encode, file, log) {
       filters: [
         ['image', 'isempty', ''],
         'AND',
-        ['custentity_ds_bamboo_id', 'isnotempty', ''],
-        'AND', ['custentity_ds_bamboo_id', 'is', '686']   // <- test one employee
+        ['custentity_ds_bamboo_id', 'isnotempty', '']
+        //'AND', ['custentity_ds_bamboo_id', 'is', '686']   // <- test one employee
       ],
       columns: [
         search.createColumn({ name: 'custentity_ds_bamboo_id', summary: 'GROUP', label: 'BambooHR ID' }),
